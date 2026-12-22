@@ -1,0 +1,177 @@
+# Espera o EAS (Expo) terminar de montar o APK, coloca no release "latest" (substitui o
+# anterior: fica sempre um só) e registra a versão para o app avisar "Baixar e instalar".
+# É chamado pela automação do projeto (repository_dispatch "apk") quando a parte nativa muda.
+# Se falhar, dá para rodar de novo à mão, com o número do build do EAS.
+# Segredos deste repositório: EXPO_TOKEN e APP_RELEASE_TOKEN.
+name: Publicar APK
+run-name: APK do build ${{ github.event.client_payload.build_id || inputs.build_id }}
+
+on:
+  repository_dispatch:
+    types: [apk]
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: 'Número (ID) do build no EAS'
+        type: string
+        required: true
+      so_conferir:
+        description: 'Só conferir os segredos e o build, sem publicar nada'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  BUILD_ID: ${{ github.event.client_payload.build_id || inputs.build_id }}
+  SUPABASE_URL: https://oykbkigwymacxmthhwhq.supabase.co
+  # Chave publishable (pública, a mesma do app).
+  SUPABASE_KEY: sb_publishable_lWLz6hBb1Rygkb-Nm5prSA_zN0P7YzI
+  APK_TAG: latest
+  APK_NAME: fator-gestao.apk
+
+concurrency:
+  group: apk-${{ github.event.client_payload.build_id || inputs.build_id }}
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Conferir os segredos e o número do build
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          APP_RELEASE_TOKEN: ${{ secrets.APP_RELEASE_TOKEN }}
+        run: |
+          missing=""
+          [ -n "$EXPO_TOKEN" ] || missing="$missing EXPO_TOKEN"
+          [ -n "$APP_RELEASE_TOKEN" ] || missing="$missing APP_RELEASE_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "::error::Segredos não cadastrados neste repositório:$missing"
+            exit 1
+          fi
+          if ! [[ "$BUILD_ID" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+            echo "::error::Número de build inválido."
+            exit 1
+          fi
+
+      # O eas-cli só precisa saber qual é o projeto; não há código neste repositório.
+      - name: Preparar o eas-cli
+        run: |
+          echo '{"name":"fator-gestao-apk","private":true}' > package.json
+          echo '{"expo":{"name":"Fator Gestão","slug":"fator-gestao","owner":"rocketges-team","extra":{"eas":{"projectId":"8e4d591e-fc8c-4e04-af36-f937534d09a4"}}}}' > app.json
+          npm install --global --no-audit --no-fund eas-cli@latest
+
+      - name: Esperar o build do EAS
+        id: build
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          set -euo pipefail
+          failures=0
+          while true; do
+            if eas build:view "$BUILD_ID" --json > build.json 2> erro.txt; then
+              failures=0
+              status=$(jq -r '.status' build.json)
+              echo "$(date -u +%H:%M) $status"
+              case "$status" in
+                FINISHED) break ;;
+                ERRORED | CANCELED | PENDING_CANCEL)
+                  echo "::error::O build do EAS não terminou com sucesso ($status)."
+                  exit 1 ;;
+              esac
+            else
+              failures=$((failures + 1))
+              echo "Consulta falhou ($failures de 10)."
+              if [ "$failures" -ge 10 ]; then
+                echo "::error::Não foi possível consultar o build no EAS."
+                exit 1
+              fi
+            fi
+            sleep 60
+          done
+          url=$(jq -r '.artifacts.buildUrl // .artifacts.applicationArchiveUrl // empty' build.json)
+          runtime=$(jq -r '.runtime.version // .runtimeVersion // empty' build.json)
+          version=$(jq -r '.appVersion // empty' build.json)
+          echo "Build pronto: versão=$version runtime=$runtime"
+          if [ -z "$url" ] || [ -z "$runtime" ] || [ -z "$version" ]; then
+            echo "::error::O EAS não devolveu o APK."
+            exit 1
+          fi
+          publish=true
+          if [ "$MANUAL" != "true" ]; then
+            # Um APK mais novo já ficou pronto? Então este não pode passar por cima dele.
+            newest=$(eas build:list --platform android --build-profile preview --status finished \
+              --limit 1 --json --non-interactive | jq -r '.[0].id // ""')
+            if [ "$newest" != "$BUILD_ID" ]; then
+              publish=false
+              echo "::notice::Já existe um APK mais novo pronto; este não foi publicado."
+            fi
+          fi
+          {
+            echo "url=$url"
+            echo "runtime=$runtime"
+            echo "version=$version"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+      # Registrar a versão que já está no banco não muda nada; só mostra se o token vale.
+      - name: Conferir o token de publicação (sem publicar)
+        if: inputs.so_conferir
+        env:
+          APP_RELEASE_TOKEN: ${{ secrets.APP_RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          current=$(curl -fsS "$SUPABASE_URL/rest/v1/app_version?select=current_version" \
+            -H "apikey: $SUPABASE_KEY" -H "Authorization: Bearer $SUPABASE_KEY" | jq -r '.[0].current_version')
+          body=$(jq -n --arg v "$current" --arg t "$APP_RELEASE_TOKEN" '{p_version: $v, p_token: $t}')
+          curl -sS -o resposta.json -X POST "$SUPABASE_URL/rest/v1/rpc/publish_app_version" \
+            -H "apikey: $SUPABASE_KEY" -H "Authorization: Bearer $SUPABASE_KEY" \
+            -H "Content-Type: application/json" -d "$body"
+          if [ "$(jq -r 'if type == "string" then . else "erro" end' resposta.json)" != "unchanged" ]; then
+            echo "::error::O segredo APP_RELEASE_TOKEN não foi aceito: $(cat resposta.json)"
+            exit 1
+          fi
+          echo "### Tudo certo: segredos aceitos e build encontrado. Nada foi publicado." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publicar no release
+        if: ${{ !inputs.so_conferir && steps.build.outputs.publish == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          URL: ${{ steps.build.outputs.url }}
+          VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$APK_NAME" "$URL"
+          notes="Fator Gestão $VERSION (Android). Baixe o arquivo $APK_NAME e instale no celular."
+          if ! gh release view "$APK_TAG" > /dev/null 2>&1; then
+            gh release create "$APK_TAG" --title "Fator Gestão (Android)" --notes "$notes"
+          fi
+          gh release upload "$APK_TAG" "$APK_NAME" --clobber
+          gh release edit "$APK_TAG" --title "Fator Gestão $VERSION (Android)" --notes "$notes"
+
+      - name: Registrar a versão
+        if: ${{ !inputs.so_conferir && steps.build.outputs.publish == 'true' }}
+        env:
+          APP_RELEASE_TOKEN: ${{ secrets.APP_RELEASE_TOKEN }}
+          VERSION: ${{ steps.build.outputs.version }}
+          RUNTIME: ${{ steps.build.outputs.runtime }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$APK_TAG/$APK_NAME"
+          body=$(jq -n --arg v "$VERSION" --arg r "$RUNTIME" --arg u "$url" --arg t "$APP_RELEASE_TOKEN" \
+            '{p_version: $v, p_runtime: $r, p_url: $u, p_token: $t}')
+          status=$(curl -sS -o resposta.json -w '%{http_code}' -X POST \
+            "$SUPABASE_URL/rest/v1/rpc/publish_android_apk" \
+            -H "apikey: $SUPABASE_KEY" -H "Authorization: Bearer $SUPABASE_KEY" \
+            -H "Content-Type: application/json" -d "$body")
+          echo "Resposta ($status): $(cat resposta.json)"
+          if [ "$status" != "200" ]; then
+            echo "::error::Falha ao registrar o APK."
+            exit 1
+          fi
+          echo "### APK $VERSION publicado: $url" >> "$GITHUB_STEP_SUMMARY"
